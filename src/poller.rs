@@ -182,6 +182,13 @@ fn resolve_agy_path() -> PathBuf {
     PathBuf::from("agy.exe")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunCommandError {
+    NotFound,
+    TimedOut,
+    SpawnFailed,
+}
+
 fn poll_antigravity() -> Result<UsageData, PollError> {
     let agy = resolve_agy_path();
     let mut cmd = Command::new(&agy);
@@ -195,43 +202,68 @@ fn poll_antigravity() -> Result<UsageData, PollError> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    let output = match run_with_timeout(&mut cmd, Duration::from_secs(15)) {
-        Some(output) => output,
-        None => {
+    let output = match run_with_timeout(&mut cmd, Duration::from_secs(30)) {
+        Ok(output) => output,
+        Err(RunCommandError::NotFound) => {
             diagnose::log(format!(
-                "Antigravity `{} usage --json` timed out or could not be started",
+                "Antigravity CLI executable not found at {}",
                 agy.display()
             ));
             return Err(PollError::NoCredentials);
+        }
+        Err(RunCommandError::TimedOut) => {
+            diagnose::log(format!(
+                "Antigravity `{} usage --json` timed out; will retry automatically",
+                agy.display()
+            ));
+            return Err(PollError::RequestFailed);
+        }
+        Err(RunCommandError::SpawnFailed) => {
+            diagnose::log(format!(
+                "Antigravity `{} usage --json` failed to start; will retry automatically",
+                agy.display()
+            ));
+            return Err(PollError::RequestFailed);
         }
     };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
-        let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+        let combined = format!("{stdout}\n{stderr}");
         diagnose::log(format!(
             "Antigravity `agy usage --json` failed ({}): {}",
             output.status,
             combined.trim()
         ));
-        if combined.contains("sign in")
-            || combined.contains("unauthorized")
-            || combined.contains("not authenticated")
-        {
-            return Err(PollError::AuthRequired);
-        }
-        if combined.contains("network")
-            || combined.contains("connect")
-            || combined.contains("dns")
-            || combined.contains("timeout")
-        {
-            return Err(PollError::NetworkUnavailable);
-        }
-        return Err(PollError::RequestFailed);
+        return Err(classify_agy_cli_failure(&combined));
     }
 
     parse_agy_usage_cli_output(&stdout)
+}
+
+fn classify_agy_cli_failure(output: &str) -> PollError {
+    let lower = output.to_ascii_lowercase();
+    if lower.contains("please sign in")
+        || lower.contains("launch the cli without arguments to sign in")
+        || lower.contains("not authenticated")
+        || lower.contains("please login")
+    {
+        return PollError::AuthRequired;
+    }
+    if lower.contains("network")
+        || lower.contains("connect")
+        || lower.contains("dns")
+        || lower.contains("timeout")
+        || lower.contains("deadline exceeded")
+    {
+        return PollError::NetworkUnavailable;
+    }
+    if lower.contains("429") || lower.contains("rate limit") || lower.contains("resource_exhausted")
+    {
+        return PollError::RateLimited(None);
+    }
+    PollError::RequestFailed
 }
 
 fn parse_agy_usage_cli_output(stdout: &str) -> Result<UsageData, PollError> {
@@ -253,25 +285,78 @@ fn parse_agy_usage_cli_output(stdout: &str) -> Result<UsageData, PollError> {
     antigravity_usage_from_summary(summary).ok_or(PollError::RequestFailed)
 }
 
-/// Spawn a command and wait up to `timeout` for it to finish.
-/// Returns None if the process fails to start or exceeds the deadline.
-fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<std::process::Output> {
-    let mut child = cmd.spawn().ok()?;
+/// Spawn a command, drain stdout/stderr concurrently so pipe buffers never deadlock,
+/// and enforce `timeout`.
+fn run_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Result<std::process::Output, RunCommandError> {
+    let mut child = cmd.spawn().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            RunCommandError::NotFound
+        } else {
+            RunCommandError::SpawnFailed
+        }
+    })?;
+
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+            buf
+        })
+    });
+
     let start = std::time::Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if start.elapsed() > timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return None;
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(RunCommandError::TimedOut);
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(50));
             }
-            Err(_) => return None,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(RunCommandError::SpawnFailed);
+            }
         }
-    }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 fn build_agent() -> Result<ureq::Agent, PollError> {
@@ -1067,6 +1152,27 @@ mod tests {
         assert!((usage.session.percentage - 19.961464).abs() < 0.001);
         assert!(usage.weekly.resets_at.is_some());
         assert!(usage.session.resets_at.is_some());
+    }
+
+    #[test]
+    fn agy_cli_failure_distinguishes_sign_in_from_transient_errors() {
+        assert_eq!(
+            classify_agy_cli_failure("Error: Please sign in to view account usage."),
+            PollError::AuthRequired
+        );
+        assert_eq!(
+            classify_agy_cli_failure("transient rpc error: deadline exceeded"),
+            PollError::NetworkUnavailable
+        );
+        assert_eq!(
+            classify_agy_cli_failure("HTTP 429 rate limit exceeded"),
+            PollError::RateLimited(None)
+        );
+        // Transient/internal error messages must NOT lock Antigravity in auth-paused mode.
+        assert_eq!(
+            classify_agy_cli_failure("warning: unauthorized cache entry refreshed; sqlite busy"),
+            PollError::RequestFailed
+        );
     }
 
     #[test]

@@ -482,7 +482,7 @@ fn run_usage_in_conpty(cmd_line: &str, cwd: &PathBuf) -> Result<String, PollErro
         }
     }
 
-    let buffer = Arc::new(Mutex::new(String::new()));
+    let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
     let reader_buf = buffer.clone();
     let out_read_addr = out_read as usize;
     let reader = std::thread::spawn(move || {
@@ -502,9 +502,8 @@ fn run_usage_in_conpty(cmd_line: &str, cwd: &PathBuf) -> Result<String, PollErro
             if ok == 0 || read == 0 {
                 break;
             }
-            let text = String::from_utf8_lossy(&chunk[..read as usize]);
             let mut guard = reader_buf.lock().unwrap_or_else(|e| e.into_inner());
-            guard.push_str(&text);
+            guard.extend_from_slice(&chunk[..read as usize]);
             if guard.len() > 256_000 {
                 break;
             }
@@ -522,7 +521,8 @@ fn run_usage_in_conpty(cmd_line: &str, cwd: &PathBuf) -> Result<String, PollErro
         std::thread::sleep(Duration::from_millis(200));
         let stripped = {
             let raw = buffer.lock().unwrap_or_else(|e| e.into_inner());
-            strip_ansi(&raw)
+            let decoded = String::from_utf8_lossy(&raw);
+            strip_ansi(&decoded)
         };
         let lower = stripped.to_ascii_lowercase();
 
@@ -602,7 +602,10 @@ fn run_usage_in_conpty(cmd_line: &str, cwd: &PathBuf) -> Result<String, PollErro
         CloseHandle(out_read);
     }
 
-    let result = buffer.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let result = {
+        let raw = buffer.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&raw).into_owned()
+    };
     Ok(result)
 }
 
@@ -663,11 +666,20 @@ pub fn strip_ansi(input: &str) -> String {
                     }
                 }
                 _ => {
-                    i += 2;
+                    i += 1;
+                    if let Some(ch) = input[i..].chars().next() {
+                        i += ch.len_utf8();
+                    }
                 }
             }
         } else {
-            let ch = input[i..].chars().next().unwrap();
+            // Advance safely if an escape sequence ever ended mid-codepoint.
+            while i < bytes.len() && !input.is_char_boundary(i) {
+                i += 1;
+            }
+            let Some(ch) = input[i..].chars().next() else {
+                break;
+            };
             let ch_len = ch.len_utf8();
             match ch {
                 '\r' => {
@@ -685,6 +697,15 @@ pub fn strip_ansi(input: &str) -> String {
     out
 }
 
+/// Slice up to `max_bytes` from `start`, always landing on a valid UTF-8 char boundary.
+fn slice_up_to_bytes(text: &str, start: usize, max_bytes: usize) -> &str {
+    let mut end = text.len().min(start.saturating_add(max_bytes));
+    while end > start && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[start..end]
+}
+
 fn parse_usage_screen(
     text: &str,
     now_local: SYSTEMTIME,
@@ -698,14 +719,14 @@ fn parse_usage_screen(
 
     let session_slice = match week_idx {
         Some(end) => &text[session_idx..end],
-        None => &text[session_idx..text.len().min(session_idx + 240)],
+        None => slice_up_to_bytes(text, session_idx, 240),
     };
     let session = parse_usage_section(session_slice, now_local, now_utc)?;
 
     let weekly = match week_idx {
         Some(start) => {
-            let end = text.len().min(start + 260);
-            parse_usage_section(&text[start..end], now_local, now_utc).unwrap_or_default()
+            let week_slice = slice_up_to_bytes(text, start, 260);
+            parse_usage_section(week_slice, now_local, now_utc).unwrap_or_default()
         }
         None => UsageSection::default(),
     };
@@ -731,8 +752,10 @@ fn parse_used_percentage(slice: &str) -> Option<f64> {
     let idx = lower.find("% used")?;
     let before = slice[..idx].trim_end();
     let num_start = before
-        .rfind(|c: char| !c.is_ascii_digit() && c != '.')
-        .map(|pos| pos + 1)
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !c.is_ascii_digit() && c != '.')
+        .map(|(pos, c)| pos + c.len_utf8())
         .unwrap_or(0);
     let value: f64 = before[num_start..].parse().ok()?;
     Some(value.clamp(0.0, 100.0))
@@ -1020,6 +1043,43 @@ mod tests {
         )
         .unwrap();
         assert_eq!(delay, 8 * 60 * 1000);
+    }
+
+    #[test]
+    fn parser_and_ansi_stripper_never_panic_on_multibyte_utf8_boundaries() {
+        let now_local = sample_local(2026, 12, 6, 17, 40);
+        let now_utc = native_interop::local_system_time_to_utc(now_local).unwrap();
+
+        // Exercise every alignment around the 240/260-byte slice boundaries with 3-byte UTF-8 chars,
+        // and also place a 3-byte bar glyph directly adjacent to the percentage digits.
+        for pad in 0..12 {
+            let filler = "a".repeat(pad);
+            let screen = format!(
+                "Current session █████████████▌26% used Resets 8pm (Europe/Budapest) \
+                 Current week (all models) {filler}█████████████▌27% used Resets Dec 12, 10pm (Europe/Budapest) \
+                 What's contributing to your usage? Approximate · sessions on this computer only · \
+                 Scanning local sessions… Refreshing usage… ←/→ to switch · Esc to close"
+            );
+            let usage = parse_usage_screen(&screen, now_local, now_utc)
+                .expect("multibyte UTF-8 screen should parse without panicking");
+            assert_eq!(usage.session.percentage, 26.0);
+            assert_eq!(usage.weekly.percentage, 27.0);
+        }
+
+        // Session-only output with 3-byte UTF-8 characters spanning byte offset 240.
+        for pad in 0..12 {
+            let session_only = format!(
+                "Current session {}█████████████▌ 15% used Resets 8pm {}",
+                "x".repeat(pad),
+                "←→…·█".repeat(40)
+            );
+            let usage = parse_usage_screen(&session_only, now_local, now_utc)
+                .expect("session-only UTF-8 screen should parse without panicking");
+            assert_eq!(usage.session.percentage, 15.0);
+        }
+
+        // Malformed ESC immediately followed by a multi-byte UTF-8 glyph.
+        assert_eq!(strip_ansi("\x1b█ok"), "ok");
     }
 
     #[test]

@@ -3034,9 +3034,9 @@ fn complete_provider_poll(
         );
         if !completion.accepted {
             // A selection change can leave a new request waiting for the old
-            // worker to finish. Release it without publishing the stale result.
+            // worker to finish. Re-arm TIMER_POLL on the UI thread without publishing.
             unsafe {
-                SetTimer(hwnd, TIMER_POLL, effective_poll_interval(s), None);
+                let _ = PostMessageW(hwnd, WM_APP_USAGE_UPDATED, WPARAM(0), LPARAM(0));
             }
             return;
         }
@@ -3074,9 +3074,6 @@ fn complete_provider_poll(
         s.data = Some(cached);
         s.has_poll_result = true;
         refresh_usage_texts(s);
-        unsafe {
-            SetTimer(hwnd, TIMER_POLL, effective_poll_interval(s), None);
-        }
         let service = &s.monitor.services[job.id];
         diagnose::log(format!(
             "provider poll completed id={} error={:?} interval_ms={}",
@@ -3115,6 +3112,19 @@ fn complete_provider_poll(
     }
     unsafe {
         let _ = PostMessageW(hwnd, WM_APP_USAGE_UPDATED, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn schedule_poll_timer(hwnd: HWND) {
+    let delay = {
+        let state = lock_state();
+        state
+            .as_ref()
+            .map(effective_poll_interval)
+            .unwrap_or(POLL_15_MIN)
+    };
+    unsafe {
+        SetTimer(hwnd, TIMER_POLL, delay, None);
     }
 }
 
@@ -3490,6 +3500,7 @@ unsafe extern "system" fn wnd_proc(
             match timer_id {
                 TIMER_POLL => {
                     request_poll(SendHwnd::from_hwnd(hwnd), false);
+                    schedule_poll_timer(hwnd);
                 }
                 TIMER_COUNTDOWN => {
                     update_display();
@@ -3524,6 +3535,7 @@ unsafe extern "system" fn wnd_proc(
         WM_APP_USAGE_UPDATED => {
             check_theme_change();
             check_language_change();
+            schedule_poll_timer(hwnd);
             render_layered();
             schedule_countdown_timer();
             suppress_tray_reposition_for(Duration::from_millis(
