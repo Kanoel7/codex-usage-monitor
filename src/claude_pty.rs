@@ -6,7 +6,9 @@
 //! cleanly via a kill-on-close Job Object. No OAuth tokens are read and no direct
 //! requests are sent to Anthropic APIs.
 
-use std::ffi::c_void;
+use std::collections::BTreeMap;
+use std::ffi::{c_void, OsString};
+use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,7 +22,11 @@ use crate::poller::PollError;
 
 const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
 const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
+const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+const STARTF_USESHOWWINDOW: u32 = 0x0000_0001;
 const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+const SW_HIDE: u16 = 0;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
 
@@ -158,6 +164,7 @@ extern "system" {
         cb_job_object_information_length: u32,
     ) -> i32;
     fn AssignProcessToJobObject(h_job: RawHandle, h_process: RawHandle) -> i32;
+    fn ResumeThread(h_thread: RawHandle) -> u32;
     fn TerminateProcess(h_process: RawHandle, u_exit_code: u32) -> i32;
     fn ReadFile(
         h_file: RawHandle,
@@ -179,10 +186,12 @@ extern "system" {
 /// Serialize ConPTY probes so at most one hidden `claude` CLI runs at a time.
 static PTY_LOCK: Mutex<()> = Mutex::new(());
 
+const CLAUDE_PROBE_ARGS: &str = "--no-chrome --strict-mcp-config";
+
 /// Resolve the official `claude` CLI command line for ConPTY execution.
 fn resolve_claude_command_line() -> Option<String> {
     if let Some(exe) = find_native_claude_exe() {
-        return Some(format!("\"{}\" --no-chrome", exe.display()));
+        return Some(format!("\"{}\" {CLAUDE_PROBE_ARGS}", exe.display()));
     }
     if let Some(cmd) = find_in_path("claude.cmd") {
         if let Some(parent) = cmd.parent() {
@@ -193,12 +202,47 @@ fn resolve_claude_command_line() -> Option<String> {
                 .join("bin")
                 .join("claude.exe");
             if native.is_file() {
-                return Some(format!("\"{}\" --no-chrome", native.display()));
+                return Some(format!("\"{}\" {CLAUDE_PROBE_ARGS}", native.display()));
             }
         }
-        return Some(format!("cmd.exe /c \"{}\" --no-chrome", cmd.display()));
+        return Some(format!(
+            "cmd.exe /c \"{}\" {CLAUDE_PROBE_ARGS}",
+            cmd.display()
+        ));
     }
     None
+}
+
+/// Build a UTF-16 double-null-terminated Windows environment block that inherits
+/// the current environment while disabling Claude Code's background auto-updater
+/// and non-essential telemetry/helper subprocesses during `/usage` probes.
+fn build_claude_env_block() -> Vec<u16> {
+    let mut vars: BTreeMap<String, (OsString, OsString)> = BTreeMap::new();
+    for (key, value) in std::env::vars_os() {
+        let upper = key.to_string_lossy().to_ascii_uppercase();
+        vars.insert(upper, (key, value));
+    }
+    for (key, value) in [
+        ("DISABLE_AUTOUPDATER", "1"),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+        ("DISABLE_TELEMETRY", "1"),
+        ("DISABLE_ERROR_REPORTING", "1"),
+    ] {
+        vars.insert(
+            key.to_string(),
+            (OsString::from(key), OsString::from(value)),
+        );
+    }
+
+    let mut block: Vec<u16> = Vec::with_capacity(4096);
+    for (_, (key, value)) in vars {
+        block.extend(key.encode_wide());
+        block.push(b'=' as u16);
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    block
 }
 
 fn find_native_claude_exe() -> Option<PathBuf> {
@@ -415,8 +459,8 @@ fn run_usage_in_conpty(cmd_line: &str, cwd: &PathBuf) -> Result<String, PollErro
             dw_x_count_chars: 0,
             dw_y_count_chars: 0,
             dw_fill_attribute: 0,
-            dw_flags: STARTF_USESTDHANDLES,
-            w_show_window: 0,
+            dw_flags: STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW,
+            w_show_window: SW_HIDE,
             cb_reserved2: 0,
             lp_reserved2: std::ptr::null_mut(),
             h_std_input: std::ptr::null_mut(),
@@ -428,6 +472,7 @@ fn run_usage_in_conpty(cmd_line: &str, cwd: &PathBuf) -> Result<String, PollErro
 
     let mut cmd_wide = native_interop::wide_str(cmd_line);
     let cwd_wide = native_interop::wide_str(&cwd.to_string_lossy());
+    let env_block = build_claude_env_block();
     let mut pi = ProcessInformation {
         h_process: std::ptr::null_mut(),
         h_thread: std::ptr::null_mut(),
@@ -442,8 +487,8 @@ fn run_usage_in_conpty(cmd_line: &str, cwd: &PathBuf) -> Result<String, PollErro
             std::ptr::null(),
             std::ptr::null(),
             0,
-            EXTENDED_STARTUPINFO_PRESENT,
-            std::ptr::null(),
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            env_block.as_ptr() as *const c_void,
             cwd_wide.as_ptr(),
             &si,
             &mut pi,
@@ -466,7 +511,8 @@ fn run_usage_in_conpty(cmd_line: &str, cwd: &PathBuf) -> Result<String, PollErro
         return Err(PollError::RequestFailed);
     }
 
-    // Bind child to a kill-on-close Job Object so zero orphan processes survive.
+    // Bind suspended child to a kill-on-close Job Object BEFORE resuming it so
+    // every spawned descendant belongs to the job and zero orphan processes survive.
     let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
     if !job.is_null() {
         let mut info = JobObjectExtendedLimitInformation::default();
@@ -480,6 +526,9 @@ fn run_usage_in_conpty(cmd_line: &str, cwd: &PathBuf) -> Result<String, PollErro
             );
             let _ = AssignProcessToJobObject(job, pi.h_process);
         }
+    }
+    unsafe {
+        let _ = ResumeThread(pi.h_thread);
     }
 
     let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -1080,6 +1129,24 @@ mod tests {
 
         // Malformed ESC immediately followed by a multi-byte UTF-8 glyph.
         assert_eq!(strip_ansi("\x1b█ok"), "ok");
+    }
+
+    #[test]
+    fn claude_env_block_is_double_null_terminated_and_disables_autoupdater() {
+        let block = build_claude_env_block();
+        assert!(block.len() >= 2);
+        assert_eq!(block[block.len() - 1], 0);
+        assert_eq!(block[block.len() - 2], 0);
+
+        let entries: Vec<String> = block[..block.len() - 1]
+            .split(|&unit| unit == 0)
+            .filter(|slice| !slice.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect();
+        assert!(entries.iter().any(|e| e == "DISABLE_AUTOUPDATER=1"));
+        assert!(entries
+            .iter()
+            .any(|e| e == "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"));
     }
 
     #[test]

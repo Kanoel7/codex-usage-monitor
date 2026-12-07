@@ -1301,6 +1301,14 @@ fn refresh_taskbar_selection(hwnd: HWND) {
         }
     }
 }
+/// Only re-parent on drag drop when the destination taskbar HWND actually
+/// changed. Enumeration indices shift whenever another monitor connects or
+/// disconnects; re-calling SetParent onto the same taskbar is unnecessary and
+/// can reset layered/Z-order state on Windows 11.
+fn should_reattach_on_drop(current_taskbar_hwnd: Option<HWND>, target_taskbar_hwnd: HWND) -> bool {
+    current_taskbar_hwnd != Some(target_taskbar_hwnd)
+}
+
 fn taskbar_at_point(pt: POINT) -> Option<(usize, native_interop::TaskbarWindow)> {
     native_interop::find_taskbars()
         .into_iter()
@@ -2525,6 +2533,7 @@ fn render_layered() {
         hwnd_val,
         is_dark,
         embedded,
+        widget_visible,
         language,
         appearance,
         strings,
@@ -2552,6 +2561,7 @@ fn render_layered() {
                 s.hwnd,
                 s.is_dark,
                 s.embedded,
+                s.widget_visible,
                 s.language,
                 s.appearance,
                 s.language.strings(),
@@ -2685,7 +2695,7 @@ fn render_layered() {
             AlphaFormat: 1, // AC_SRC_ALPHA
         };
 
-        let _ = UpdateLayeredWindow(
+        let updated = UpdateLayeredWindow(
             hwnd,
             screen_dc,
             None,
@@ -2696,6 +2706,25 @@ fn render_layered() {
             Some(&blend),
             ULW_ALPHA,
         );
+        if updated.is_err() {
+            native_interop::ensure_layered_style(hwnd);
+            if let Err(error) = UpdateLayeredWindow(
+                hwnd,
+                screen_dc,
+                None,
+                Some(&sz),
+                mem_dc,
+                Some(&pt_src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            ) {
+                diagnose::log_error("UpdateLayeredWindow failed after layered retry", error);
+            }
+        }
+        if widget_visible {
+            native_interop::bring_to_top(hwnd);
+        }
 
         // Cleanup
         SelectObject(mem_dc, old_bmp);
@@ -3471,6 +3500,9 @@ unsafe extern "system" fn wnd_proc(
             if wparam.0 == PBT_APMRESUMEAUTOMATIC as usize
                 || wparam.0 == PBT_APMRESUMESUSPEND as usize =>
         {
+            refresh_taskbar_selection(hwnd);
+            position_at_taskbar();
+            render_layered();
             recover_polling(hwnd, false);
             LRESULT(1)
         }
@@ -3670,7 +3702,7 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(s) = state.as_mut() {
                     if s.dragging {
                         s.dragging = false;
-                        Some((s.taskbar_index, s.drag_start_client_x))
+                        Some((s.taskbar_hwnd, s.drag_start_client_x))
                     } else {
                         None
                     }
@@ -3678,10 +3710,10 @@ unsafe extern "system" fn wnd_proc(
                     None
                 }
             };
-            if let Some((current_taskbar_index, drag_start_client_x)) = drag_result {
+            if let Some((current_taskbar_hwnd, drag_start_client_x)) = drag_result {
                 let _ = ReleaseCapture();
                 if let Some((target_index, target_taskbar)) = taskbar_at_point(pt) {
-                    if target_index != current_taskbar_index {
+                    if should_reattach_on_drop(current_taskbar_hwnd, target_taskbar.hwnd) {
                         let new_x = position_for_drop_point(
                             target_taskbar.rect,
                             total_widget_width(),
@@ -3703,6 +3735,11 @@ unsafe extern "system" fn wnd_proc(
                             drop(state);
                             position_at_taskbar();
                             render_layered();
+                        }
+                    } else {
+                        let mut state = lock_state();
+                        if let Some(s) = state.as_mut() {
+                            s.taskbar_index = target_index;
                         }
                     }
                 }
@@ -5610,5 +5647,14 @@ mod companion_tests {
         );
         // No room on either side: stay on the taskbar.
         assert_eq!(beside_occupied_x(400, 250, &[(100, 350)], 8), 0);
+    }
+
+    #[test]
+    fn same_taskbar_hwnd_does_not_reattach_when_index_shifts() {
+        let primary = HWND(0x1001 as *mut _);
+        let secondary = HWND(0x2002 as *mut _);
+        assert!(!should_reattach_on_drop(Some(primary), primary));
+        assert!(should_reattach_on_drop(Some(primary), secondary));
+        assert!(should_reattach_on_drop(None, primary));
     }
 }

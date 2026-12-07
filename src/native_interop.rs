@@ -201,7 +201,10 @@ pub fn embed_in_taskbar(hwnd: HWND, taskbar_hwnd: HWND) -> windows::core::Result
         let _ = SetWindowLongW(
             hwnd,
             GWL_EXSTYLE,
-            ex_style | WS_EX_TOOLWINDOW.0 as i32 | WS_EX_NOACTIVATE.0 as i32,
+            ex_style
+                | WS_EX_LAYERED.0 as i32
+                | WS_EX_TOOLWINDOW.0 as i32
+                | WS_EX_NOACTIVATE.0 as i32,
         );
 
         // Change from popup to child
@@ -218,6 +221,7 @@ pub fn embed_in_taskbar(hwnd: HWND, taskbar_hwnd: HWND) -> windows::core::Result
             return Err(result.err().unwrap_or_else(|| windows::core::Error::new(
                 windows::core::HRESULT(0x80004005u32 as i32), "Taskbar parent verification failed")));
         }
+        bring_to_top(hwnd);
         Ok(())
     }
 }
@@ -349,10 +353,36 @@ mod attachment_tests {
     }
 }
 
-/// Move the window
+/// Keep an embedded widget above Windows 11's XAML taskbar sibling without
+/// stealing focus.
+pub fn bring_to_top(hwnd: HWND) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Ensure WS_EX_LAYERED is present before retrying UpdateLayeredWindow.
+pub fn ensure_layered_style(hwnd: HWND) {
+    unsafe {
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        if ex_style & WS_EX_LAYERED.0 as i32 == 0 {
+            let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_LAYERED.0 as i32);
+        }
+    }
+}
+
+/// Move the window and keep it on top of its taskbar sibling Z-order.
 pub fn move_window(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
     unsafe {
-        let _ = MoveWindow(hwnd, x, y, w, h, true);
+        let _ = SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_NOACTIVATE);
     }
 }
 
