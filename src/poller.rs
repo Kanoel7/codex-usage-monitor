@@ -193,10 +193,13 @@ fn poll_antigravity() -> Result<UsageData, PollError> {
     let agy = resolve_agy_path();
     let mut cmd = Command::new(&agy);
     // Clear SSH_* variables so `agy` reads its standard Windows Credential Manager session.
+    // Disable `agy`'s background auto-updater: every ~15 minutes it otherwise spawns a detached
+    // child `agy.exe` without CREATE_NO_WINDOW, flashing an empty Windows Terminal window.
     cmd.args(["usage", "--json"])
         .env_remove("SSH_CLIENT")
         .env_remove("SSH_CONNECTION")
         .env_remove("SSH_TTY")
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
