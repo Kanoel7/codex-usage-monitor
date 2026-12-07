@@ -215,16 +215,20 @@ fn resolve_claude_command_line() -> Option<String> {
 
 /// Build a UTF-16 double-null-terminated Windows environment block that inherits
 /// the current environment while disabling Claude Code's background auto-updater
-/// and non-essential telemetry/helper subprocesses during `/usage` probes.
+/// and telemetry during `/usage` probes.
+///
+/// IMPORTANT: Do NOT set `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` here —
+/// Claude Code treats the `/usage` HTTP refresh as non-essential traffic and
+/// will fail with `Showing last-known usage ... (couldn't refresh)`.
 fn build_claude_env_block() -> Vec<u16> {
     let mut vars: BTreeMap<String, (OsString, OsString)> = BTreeMap::new();
     for (key, value) in std::env::vars_os() {
         let upper = key.to_string_lossy().to_ascii_uppercase();
         vars.insert(upper, (key, value));
     }
+    vars.remove("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
     for (key, value) in [
         ("DISABLE_AUTOUPDATER", "1"),
-        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
         ("DISABLE_TELEMETRY", "1"),
         ("DISABLE_ERROR_REPORTING", "1"),
     ] {
@@ -337,11 +341,25 @@ pub fn poll_usage() -> Result<UsageData, PollError> {
     ));
 
     let raw_output = run_usage_in_conpty(&cmd_line, &cwd)?;
+    let rendered = render_terminal_screen(&raw_output, 120, 40);
     let stripped = strip_ansi(&raw_output);
     let now_utc = SystemTime::now();
     let now_local = native_interop::system_time_to_local(now_utc).unwrap_or_default();
 
-    if let Some(usage) = parse_usage_screen(&stripped, now_local, now_utc) {
+    let rendered_lower = rendered.to_ascii_lowercase();
+    let stale_cache_notice = rendered_lower.contains("couldn't refresh")
+        || rendered_lower.contains("showing last-known usage");
+
+    if let Some(usage) = parse_usage_screen(&rendered, now_local, now_utc)
+        .or_else(|| parse_usage_screen(&stripped, now_local, now_utc))
+    {
+        let session_expired = usage.session.resets_at.is_some_and(|r| r <= now_utc);
+        if stale_cache_notice && session_expired {
+            diagnose::log(
+                "Claude ConPTY `/usage` returned expired cached usage (`couldn't refresh`); retrying",
+            );
+            return Err(PollError::RequestFailed);
+        }
         return Ok(usage);
     }
 
@@ -616,20 +634,46 @@ fn run_usage_in_conpty(cmd_line: &str, cwd: &PathBuf) -> Result<String, PollErro
                 sent_usage_at = Some(Instant::now());
             }
         } else {
-            let has_session = lower.contains("current session") && lower.contains("% used");
-            let has_week = lower.contains("current week") && lower.matches("% used").count() >= 2;
-            if has_session && has_week {
-                // Give Ink one brief frame to finish printing the weekly reset line.
-                std::thread::sleep(Duration::from_millis(300));
-                break;
-            }
+            // Evaluate the live rendered 120x40 screen so we see when Ink clears
+            // `Refreshing usage…` after the live HTTP response arrives.
+            let screen = {
+                let raw = buffer.lock().unwrap_or_else(|e| e.into_inner());
+                let decoded = String::from_utf8_lossy(&raw);
+                render_terminal_screen(&decoded, 120, 40)
+            };
+            let screen_lower = screen.to_ascii_lowercase();
+            let has_session =
+                screen_lower.contains("current session") && screen_lower.contains("% used");
+            let has_week = screen_lower.contains("current week")
+                && screen_lower.matches("% used").count() >= 2;
+            let is_refreshing = screen_lower.contains("refreshing usage");
+            let refresh_failed = screen_lower.contains("couldn't refresh")
+                || screen_lower.contains("showing last-known usage");
+
             if has_session && session_seen_at.is_none() {
                 session_seen_at = Some(Instant::now());
             }
-            if session_seen_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(1800)) {
+            if has_session && has_week {
+                // Wait until `Refreshing usage…` disappears (live HTTP update finished)
+                // rather than breaking on the initial stale cached frame.
+                let wait_elapsed = session_seen_at
+                    .map(|t| t.elapsed())
+                    .unwrap_or_default();
+                if (!is_refreshing && wait_elapsed >= Duration::from_millis(600))
+                    || refresh_failed
+                    || wait_elapsed >= Duration::from_secs(6)
+                {
+                    // Give Ink one brief frame to finish printing any trailing diff.
+                    std::thread::sleep(Duration::from_millis(250));
+                    break;
+                }
+            }
+            if !has_week
+                && session_seen_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(4))
+            {
                 break;
             }
-            if sent_usage_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(9)) {
+            if sent_usage_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(11)) {
                 break;
             }
         }
@@ -746,6 +790,174 @@ pub fn strip_ansi(input: &str) -> String {
     out
 }
 
+/// Replay ConPTY ANSI output onto a `cols x rows` virtual screen buffer so
+/// Ink's in-place cursor updates (e.g. `14% -> 15%` after `Refreshing usage…`)
+/// overwrite the cached frame instead of being lost in a linear stream.
+pub fn render_terminal_screen(input: &str, cols: usize, rows: usize) -> String {
+    let mut grid = vec![vec![' '; cols]; rows];
+    let mut row: usize = 0;
+    let mut col: usize = 0;
+    let bytes = input.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == 0x1B {
+            if i + 1 >= bytes.len() {
+                break;
+            }
+            match bytes[i + 1] {
+                b'[' => {
+                    i += 2;
+                    let param_start = i;
+                    while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        let params_str = &input[param_start..i];
+                        let cmd = bytes[i];
+                        i += 1;
+                        let is_private = params_str.starts_with('?')
+                            || params_str.starts_with('>')
+                            || params_str.starts_with('!');
+                        if !is_private {
+                            let nums: Vec<usize> = if params_str.is_empty() {
+                                Vec::new()
+                            } else {
+                                params_str
+                                    .split(';')
+                                    .map(|p| p.parse::<usize>().unwrap_or(0))
+                                    .collect()
+                            };
+                            let n1 = nums.first().copied().unwrap_or(0);
+                            let n2 = nums.get(1).copied().unwrap_or(0);
+                            match cmd {
+                                b'H' | b'f' => {
+                                    row = n1.saturating_sub(1).min(rows - 1);
+                                    col = n2.saturating_sub(1).min(cols - 1);
+                                }
+                                b'A' => row = row.saturating_sub(n1.max(1)),
+                                b'B' => row = (row + n1.max(1)).min(rows - 1),
+                                b'C' => col = (col + n1.max(1)).min(cols - 1),
+                                b'D' => col = col.saturating_sub(n1.max(1)),
+                                b'G' => col = n1.saturating_sub(1).min(cols - 1),
+                                b'd' => row = n1.saturating_sub(1).min(rows - 1),
+                                b'J' => match n1 {
+                                    0 => {
+                                        for c in col..cols {
+                                            grid[row][c] = ' ';
+                                        }
+                                        for line in grid.iter_mut().skip(row + 1) {
+                                            line.fill(' ');
+                                        }
+                                    }
+                                    1 => {
+                                        for line in grid.iter_mut().take(row) {
+                                            line.fill(' ');
+                                        }
+                                        for c in 0..=col.min(cols - 1) {
+                                            grid[row][c] = ' ';
+                                        }
+                                    }
+                                    2 | 3 => {
+                                        for line in &mut grid {
+                                            line.fill(' ');
+                                        }
+                                    }
+                                    _ => {}
+                                },
+                                b'K' => match n1 {
+                                    0 => {
+                                        for c in col..cols {
+                                            grid[row][c] = ' ';
+                                        }
+                                    }
+                                    1 => {
+                                        for c in 0..=col.min(cols - 1) {
+                                            grid[row][c] = ' ';
+                                        }
+                                    }
+                                    2 => grid[row].fill(' '),
+                                    _ => {}
+                                },
+                                b'X' => {
+                                    let end = (col + n1.max(1)).min(cols);
+                                    for c in col..end {
+                                        grid[row][c] = ' ';
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                b']' => {
+                    i += 2;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {
+                    i += 1;
+                    if let Some(ch) = input[i..].chars().next() {
+                        i += ch.len_utf8();
+                    }
+                }
+            }
+        } else {
+            while i < bytes.len() && !input.is_char_boundary(i) {
+                i += 1;
+            }
+            let Some(ch) = input[i..].chars().next() else {
+                break;
+            };
+            i += ch.len_utf8();
+            match ch {
+                '\r' => col = 0,
+                '\n' => {
+                    if row + 1 < rows {
+                        row += 1;
+                    } else {
+                        grid.rotate_left(1);
+                        grid[rows - 1].fill(' ');
+                    }
+                }
+                '\x08' => col = col.saturating_sub(1),
+                c if c.is_control() => {}
+                c => {
+                    if col >= cols {
+                        col = 0;
+                        if row + 1 < rows {
+                            row += 1;
+                        } else {
+                            grid.rotate_left(1);
+                            grid[rows - 1].fill(' ');
+                        }
+                    }
+                    grid[row][col] = c;
+                    col += 1;
+                }
+            }
+        }
+    }
+
+    grid.into_iter()
+        .map(|line| {
+            let s: String = line.into_iter().collect();
+            s.trim_end().to_string()
+        })
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Slice up to `max_bytes` from `start`, always landing on a valid UTF-8 char boundary.
 fn slice_up_to_bytes(text: &str, start: usize, max_bytes: usize) -> &str {
     let mut end = text.len().min(start.saturating_add(max_bytes));
@@ -754,6 +966,9 @@ fn slice_up_to_bytes(text: &str, start: usize, max_bytes: usize) -> &str {
     }
     &text[start..end]
 }
+
+/// Maximum plausible time until reset for a 5-hour session window (5h + 1h clock/DST margin).
+const MAX_SESSION_ROLLOVER_HORIZON: Duration = Duration::from_secs(6 * 3600);
 
 fn parse_usage_screen(
     text: &str,
@@ -770,12 +985,17 @@ fn parse_usage_screen(
         Some(end) => &text[session_idx..end],
         None => slice_up_to_bytes(text, session_idx, 240),
     };
-    let session = parse_usage_section(session_slice, now_local, now_utc)?;
+    let session = parse_usage_section(
+        session_slice,
+        now_local,
+        now_utc,
+        Some(MAX_SESSION_ROLLOVER_HORIZON),
+    )?;
 
     let weekly = match week_idx {
         Some(start) => {
             let week_slice = slice_up_to_bytes(text, start, 260);
-            parse_usage_section(week_slice, now_local, now_utc).unwrap_or_default()
+            parse_usage_section(week_slice, now_local, now_utc, None).unwrap_or_default()
         }
         None => UsageSection::default(),
     };
@@ -787,9 +1007,10 @@ fn parse_usage_section(
     slice: &str,
     now_local: SYSTEMTIME,
     now_utc: SystemTime,
+    max_time_only_rollover: Option<Duration>,
 ) -> Option<UsageSection> {
     let percentage = parse_used_percentage(slice)?;
-    let resets_at = parse_resets_field(slice, now_local, now_utc);
+    let resets_at = parse_resets_field(slice, now_local, now_utc, max_time_only_rollover);
     Some(UsageSection {
         percentage,
         resets_at,
@@ -814,11 +1035,12 @@ fn parse_resets_field(
     slice: &str,
     now_local: SYSTEMTIME,
     now_utc: SystemTime,
+    max_time_only_rollover: Option<Duration>,
 ) -> Option<SystemTime> {
     let lower = slice.to_ascii_lowercase();
     let idx = lower.find("resets ")?;
     let after = slice[idx + "resets ".len()..].trim_start();
-    parse_reset_expression(after, now_local, now_utc)
+    parse_reset_expression_with_horizon(after, now_local, now_utc, max_time_only_rollover)
 }
 
 fn parse_rate_limit_delay_ms(
@@ -846,6 +1068,15 @@ fn parse_reset_expression(
     now_local: SYSTEMTIME,
     now_utc: SystemTime,
 ) -> Option<SystemTime> {
+    parse_reset_expression_with_horizon(raw, now_local, now_utc, None)
+}
+
+fn parse_reset_expression_with_horizon(
+    raw: &str,
+    now_local: SYSTEMTIME,
+    now_utc: SystemTime,
+    max_time_only_rollover: Option<Duration>,
+) -> Option<SystemTime> {
     // Stop at timezone parenthetical, newline, or next sentence marker.
     let head = raw
         .split(['(', '\n', '\r', ')'])
@@ -870,7 +1101,13 @@ fn parse_reset_expression(
 
     // Case 1: time only (e.g. "8pm" or "16:03")
     if let Some((hour, minute)) = parse_clock_time(tokens[0]) {
-        return local_time_next_occurrence(now_local, now_utc, hour, minute);
+        return local_time_next_occurrence(
+            now_local,
+            now_utc,
+            hour,
+            minute,
+            max_time_only_rollover,
+        );
     }
 
     // Case 2: Month Day [Year] Time (e.g. "Dec 12 10pm" or "Dec 12 2026 10:30pm")
@@ -929,6 +1166,7 @@ fn local_time_next_occurrence(
     now_utc: SystemTime,
     hour: u16,
     minute: u16,
+    max_rollover_horizon: Option<Duration>,
 ) -> Option<SystemTime> {
     let today = native_interop::local_system_time_to_utc(SYSTEMTIME {
         wYear: now_local.wYear,
@@ -941,7 +1179,15 @@ fn local_time_next_occurrence(
         wDayOfWeek: 0,
     })?;
     if today <= now_utc {
-        today.checked_add(Duration::from_secs(24 * 3600))
+        let tomorrow = today.checked_add(Duration::from_secs(24 * 3600))?;
+        if let Some(limit) = max_rollover_horizon {
+            // For a 5-hour session window, an expired reset (e.g. `2pm` at `14:47`)
+            // must NOT roll forward +24h into an impossible `23h` countdown.
+            if tomorrow.duration_since(now_utc).is_ok_and(|d| d > limit) {
+                return Some(today);
+            }
+        }
+        Some(tomorrow)
     } else {
         Some(today)
     }
@@ -1132,7 +1378,46 @@ mod tests {
     }
 
     #[test]
-    fn claude_env_block_is_double_null_terminated_and_disables_autoupdater() {
+    fn expired_session_reset_never_rolls_to_23_hours() {
+        // Stale cache shows "Resets 2pm" at 14:47 (47 minutes past reset).
+        // Must stay at today 14:00 (expired), NOT roll forward to tomorrow 14:00 (+23h13m).
+        let now_local = sample_local(2026, 12, 7, 14, 47);
+        let now_utc = native_interop::local_system_time_to_utc(now_local).unwrap();
+        let screen = "Current session ██████████████████ 90% used Resets 2pm (Europe/Budapest) \
+                      Current week (all models) ██████████ 55% used Resets Dec 12, 10pm (Europe/Budapest)";
+        let usage = parse_usage_screen(screen, now_local, now_utc).unwrap();
+        let expected_expired =
+            native_interop::local_system_time_to_utc(sample_local(2026, 12, 7, 14, 0)).unwrap();
+        assert_eq!(usage.session.resets_at, Some(expected_expired));
+
+        // Midnight wraparound within 5h (22:15 -> Resets 2am tomorrow = +3h45m) still works!
+        let night_local = sample_local(2026, 12, 6, 22, 15);
+        let night_utc = native_interop::local_system_time_to_utc(night_local).unwrap();
+        let night_screen = "Current session ████ 20% used Resets 2am (Europe/Budapest)";
+        let night_usage = parse_usage_screen(night_screen, night_local, night_utc).unwrap();
+        let expected_tomorrow =
+            native_interop::local_system_time_to_utc(sample_local(2026, 12, 7, 2, 0)).unwrap();
+        assert_eq!(night_usage.session.resets_at, Some(expected_tomorrow));
+    }
+
+    #[test]
+    fn terminal_screen_renderer_applies_ink_inplace_usage_updates() {
+        // Frame 1: cached 14% used, then Ink moves cursor up & overwrites digits to 15% used.
+        let raw = "\x1b[1;1HCurrent session 14% used Resets 7pm (Europe/Budapest)\
+                   \x1b[2;1HCurrent week (all models) 54% used Resets Dec 12, 10pm (Europe/Budapest)\
+                   \x1b[3;1HRefreshing usage…\
+                   \x1b[1;18H5\x1b[2;28H5\x1b[3;1H\x1b[2K←/→ to switch · Esc to close";
+        let rendered = render_terminal_screen(raw, 120, 40);
+        let now_local = sample_local(2026, 12, 7, 14, 47);
+        let now_utc = native_interop::local_system_time_to_utc(now_local).unwrap();
+        let usage = parse_usage_screen(&rendered, now_local, now_utc).unwrap();
+        assert_eq!(usage.session.percentage, 15.0);
+        assert_eq!(usage.weekly.percentage, 55.0);
+        assert!(!rendered.to_ascii_lowercase().contains("refreshing usage"));
+    }
+
+    #[test]
+    fn claude_env_block_is_double_null_terminated_and_keeps_usage_refresh_enabled() {
         let block = build_claude_env_block();
         assert!(block.len() >= 2);
         assert_eq!(block[block.len() - 1], 0);
@@ -1144,9 +1429,9 @@ mod tests {
             .map(String::from_utf16_lossy)
             .collect();
         assert!(entries.iter().any(|e| e == "DISABLE_AUTOUPDATER=1"));
-        assert!(entries
+        assert!(!entries
             .iter()
-            .any(|e| e == "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"));
+            .any(|e| e.starts_with("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=")));
     }
 
     #[test]
@@ -1155,11 +1440,16 @@ mod tests {
         let cmd_line = resolve_claude_command_line().unwrap();
         let cwd = probe_working_dir();
         let raw = run_usage_in_conpty(&cmd_line, &cwd).unwrap();
-        let stripped = strip_ansi(&raw);
-        println!("STRIPPED (len={}):\n{}", stripped.len(), stripped);
+        let rendered = render_terminal_screen(&raw, 120, 40);
+        println!("RENDERED (len={}):\n{}", rendered.len(), rendered);
+        let lower = rendered.to_ascii_lowercase();
+        assert!(
+            !lower.contains("couldn't refresh"),
+            "live /usage must refresh from server instead of failing with couldn't refresh"
+        );
         let now_utc = SystemTime::now();
         let now_local = native_interop::system_time_to_local(now_utc).unwrap_or_default();
-        let usage = parse_usage_screen(&stripped, now_local, now_utc)
+        let usage = parse_usage_screen(&rendered, now_local, now_utc)
             .expect("live Claude ConPTY /usage should parse");
         println!("LIVE CLAUDE USAGE: {usage:?}");
         assert!(usage.session.percentage >= 0.0 && usage.session.percentage <= 100.0);
